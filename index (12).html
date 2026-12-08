@@ -1,0 +1,1249 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Gullar bog'i</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  canvas {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+    background: #000;
+  }
+  #title {
+    position: fixed;
+    top: 16px;
+    left: 0;
+    right: 0;
+    text-align: center;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.28em;
+    text-transform: uppercase;
+    color: rgba(190, 190, 205, 0.55);
+    pointer-events: none;
+  }
+  #tabs {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: max(14px, env(safe-area-inset-bottom));
+    display: flex;
+    gap: 6px;
+    padding: 0 12px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    z-index: 3;
+  }
+  #tabs::-webkit-scrollbar { display: none; }
+  #tabs button:first-child { margin-left: auto; }
+  #tabs button:last-child { margin-right: auto; }
+  #tabs button {
+    flex: none;
+    font: inherit;
+    font-size: 12px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.04);
+    color: #9a9aa8;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  #tabs button.on {
+    color: #fff;
+    border-color: rgba(255, 255, 255, 0.75);
+    background: rgba(255, 255, 255, 0.1);
+  }
+  #start {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.6);
+    color: #ff9ab4;
+    font-size: 20px;
+    letter-spacing: 1px;
+    cursor: pointer;
+    z-index: 5;
+    animation: puls 1.6s ease-in-out infinite;
+  }
+  @keyframes puls { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+  #mute {
+    position: fixed;
+    top: 10px;
+    left: 10px;
+    z-index: 6;
+    width: 38px;
+    height: 38px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.45);
+    color: #ddd;
+    font-size: 17px;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="title"></div>
+<div id="tabs"></div>
+<audio id="music" src="music.mp3" loop preload="auto"></audio>
+<div id="start">Boshlash uchun bosing &#10048;</div>
+<button id="mute" aria-label="Ovoz">&#128266;</button>
+
+<script>
+(function () {
+  "use strict";
+
+  /* =====================================================================
+     1. Umumiy narsalar
+     ===================================================================== */
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  var glow = document.createElement("canvas");
+  var gctx = glow.getContext("2d");
+  var titleEl = document.getElementById("title");
+  var tabsEl = document.getElementById("tabs");
+
+  var MOBILE = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+  var DENS = MOBILE ? 0.55 : 1;          // nuqtalar zichligi (telefonda kamroq)
+  var DS = Math.sqrt(DENS);
+  var SZM = MOBILE ? 1.25 : 1;           // nuqta kattaligi koeffitsienti
+
+  var PI = Math.PI, TAU = Math.PI * 2;
+
+  // tasodifiy sonlar (har safar bir xil gul chiqishi uchun)
+  var seed = 1;
+  function R() {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    var t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  function rr(a, b) { return a + (b - a) * R(); }
+
+  function clamp(x, a, b) { return x < a ? a : (x > b ? b : x); }
+  function mixc(a, b, t) {
+    t = clamp(t, 0, 1);
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  }
+  function norm3(v) {
+    var l = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) || 1;
+    return [v[0] / l, v[1] / l, v[2] / l];
+  }
+  function cross3(a, b) {
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  }
+
+  /* =====================================================================
+     2. Nuqta yig'uvchi (builder) va transformatsiyalar
+        Har bir nuqta 17 ta son: x y z | nx ny nz | r g b | o'lcham | t0 |
+        langar(3) | chiziq vektori(3)
+     ===================================================================== */
+  var STRIDE = 17;
+  var PT = [];
+  var TF = { m: [1, 0, 0, 0, 1, 0, 0, 0, 1], o: [0, 0, 0], s: 1 };
+  var stack = [];
+
+  function mmul(a, b) {
+    var r = new Array(9);
+    for (var i = 0; i < 3; i++) {
+      for (var j = 0; j < 3; j++) {
+        r[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+      }
+    }
+    return r;
+  }
+  function pushTF(m, o, s) {
+    stack.push(TF);
+    var p = TF;
+    var no = [
+      p.m[0] * o[0] + p.m[1] * o[1] + p.m[2] * o[2] + p.o[0],
+      p.m[3] * o[0] + p.m[4] * o[1] + p.m[5] * o[2] + p.o[1],
+      p.m[6] * o[0] + p.m[7] * o[1] + p.m[8] * o[2] + p.o[2]
+    ];
+    TF = { m: mmul(p.m, m), o: no, s: p.s * (s || 1) };
+  }
+  function popTF() { TF = stack.pop(); }
+
+  function rotYm(a) { var c = Math.cos(a), s = Math.sin(a); return [c, 0, s, 0, 1, 0, -s, 0, c]; }
+  function rotXm(a) { var c = Math.cos(a), s = Math.sin(a); return [1, 0, 0, 0, c, -s, 0, s, c]; }
+  function rotZm(a) { var c = Math.cos(a), s = Math.sin(a); return [c, -s, 0, s, c, 0, 0, 0, 1]; }
+  function scaleM(s) { return [s, 0, 0, 0, s, 0, 0, 0, s]; }
+
+  // asos: Y o'qi = dir (gul boshi shu tomonga qaraydi)
+  function basisUp(dir, roll) {
+    var Y = norm3(dir);
+    var ref = Math.abs(Y[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+    var X = norm3(cross3(ref, Y));
+    var Z = cross3(X, Y);
+    var m = [X[0], Y[0], Z[0], X[1], Y[1], Z[1], X[2], Y[2], Z[2]];
+    return roll ? mmul(m, rotYm(roll)) : m;
+  }
+  // asos: X o'qi = dir (barg shu tomonga cho'ziladi)
+  function basisAlong(dir) {
+    var X = norm3(dir);
+    var Z = cross3(X, [0, 1, 0]);
+    if (Math.abs(Z[0]) + Math.abs(Z[1]) + Math.abs(Z[2]) < 0.05) Z = cross3(X, [0, 0, 1]);
+    Z = norm3(Z);
+    var Y = cross3(Z, X);
+    return [X[0], Y[0], Z[0], X[1], Y[1], Z[1], X[2], Y[2], Z[2]];
+  }
+
+  function place(pos, dir, roll, scale, fn) {
+    pushTF(basisUp(dir, roll), pos, scale);
+    fn();
+    popTF();
+  }
+  function placeAlong(pos, dir, scale, fn) {
+    pushTF(basisAlong(dir), pos, scale);
+    fn();
+    popTF();
+  }
+
+  // nuqtani qo'shish (joriy transformatsiya bilan)
+  function E(x, y, z, nx, ny, nz, c, size, t0, ax, ay, az, lx, ly, lz) {
+    var m = TF.m, o = TF.o;
+    var X = m[0] * x + m[1] * y + m[2] * z + o[0];
+    var Y = m[3] * x + m[4] * y + m[5] * z + o[1];
+    var Z = m[6] * x + m[7] * y + m[8] * z + o[2];
+    var NX = m[0] * nx + m[1] * ny + m[2] * nz;
+    var NY = m[3] * nx + m[4] * ny + m[5] * nz;
+    var NZ = m[6] * nx + m[7] * ny + m[8] * nz;
+    var nl = Math.sqrt(NX * NX + NY * NY + NZ * NZ) || 1;
+    var AX, AY, AZ;
+    if (ax === undefined) { AX = X; AY = Y; AZ = Z; }
+    else {
+      AX = m[0] * ax + m[1] * ay + m[2] * az + o[0];
+      AY = m[3] * ax + m[4] * ay + m[5] * az + o[1];
+      AZ = m[6] * ax + m[7] * ay + m[8] * az + o[2];
+    }
+    var LX = 0, LY = 0, LZ = 0;
+    if (lx !== undefined) {
+      LX = m[0] * lx + m[1] * ly + m[2] * lz;
+      LY = m[3] * lx + m[4] * ly + m[5] * lz;
+      LZ = m[6] * lx + m[7] * ly + m[8] * lz;
+    }
+    PT.push(X, Y, Z, NX / nl, NY / nl, NZ / nl,
+            c[0], c[1], c[2], size * TF.s, t0,
+            AX, AY, AZ, LX, LY, LZ);
+  }
+
+  /* Parametrik sirtni nuqtalar bilan to'ldirish.
+     fn(u,v) -> [x,y,z],  cf(u,v) -> [r,g,b]
+     o: { t0: fn(u,v), size, fur: fn(u,v) -> ehtimol, furLen, anchor:[x,y,z] yoki null } */
+  function surf(fn, cf, nu, nv, o) {
+    o = o || {};
+    nu = Math.max(2, Math.round(nu * DS));
+    nv = Math.max(2, Math.round(nv * DS));
+    var size = (o.size || 1) * SZM;
+    var anchor = o.anchor === undefined ? [0, 0, 0] : o.anchor;
+    var eps = 0.004;
+    for (var iu = 0; iu < nu; iu++) {
+      for (var iv = 0; iv < nv; iv++) {
+        var u = (iu + R()) / nu, v = (iv + R()) / nv;
+        var p = fn(u, v), pu = fn(u + eps, v), pv = fn(u, v + eps);
+        var n = norm3(cross3([pu[0] - p[0], pu[1] - p[1], pu[2] - p[2]],
+                             [pv[0] - p[0], pv[1] - p[1], pv[2] - p[2]]));
+        var c = cf(u, v);
+        var j = 0.9 + 0.2 * R();
+        var col = [c[0] * j, c[1] * j, c[2] * j];
+        var t0 = o.t0 ? o.t0(u, v) : 1;
+        if (anchor) E(p[0], p[1], p[2], n[0], n[1], n[2], col, size, t0, anchor[0], anchor[1], anchor[2]);
+        else E(p[0], p[1], p[2], n[0], n[1], n[2], col, size, t0);
+        if (o.fur) {
+          var pr = o.fur(u, v);
+          if (pr > 0 && R() < pr) {
+            var len = (o.furLen || 0.06) * (0.5 + R());
+            var dx = anchor ? p[0] - anchor[0] : 0, dy = anchor ? p[1] - anchor[1] : 0, dz = anchor ? p[2] - anchor[2] : 0;
+            var dn = norm3([dx, dy, dz]);
+            var lx = dn[0] * len * 0.7 + n[0] * len * 0.4 + (R() - 0.5) * len * 0.5;
+            var ly = dn[1] * len * 0.7 + n[1] * len * 0.4 + (R() - 0.5) * len * 0.5;
+            var lz = dn[2] * len * 0.7 + n[2] * len * 0.4 + (R() - 0.5) * len * 0.5;
+            var fc = mixc(col, [255, 255, 255], 0.55);
+            if (anchor) E(p[0], p[1], p[2], n[0], n[1], n[2], fc, 1, t0, anchor[0], anchor[1], anchor[2], lx, ly, lz);
+            else E(p[0], p[1], p[2], n[0], n[1], n[2], fc, 1, t0, undefined, undefined, undefined, lx, ly, lz);
+          }
+        }
+      }
+    }
+  }
+
+  // Egri chiziq bo'ylab (Bezier) naycha: poya
+  function bez(p0, p1, p2, u) {
+    var o = 1 - u;
+    return [o * o * p0[0] + 2 * o * u * p1[0] + u * u * p2[0],
+            o * o * p0[1] + 2 * o * u * p1[1] + u * u * p2[1],
+            o * o * p0[2] + 2 * o * u * p1[2] + u * u * p2[2]];
+  }
+  function stem(p0, p1, p2, rad, col, t0a, t0b) {
+    var len = Math.sqrt(Math.pow(p2[0] - p0[0], 2) + Math.pow(p2[1] - p0[1], 2) + Math.pow(p2[2] - p0[2], 2));
+    var steps = Math.max(8, Math.round(len / 0.018 * DS));
+    for (var i = 0; i <= steps; i++) {
+      var u = i / steps;
+      var p = bez(p0, p1, p2, u), q = bez(p0, p1, p2, Math.min(1, u + 0.02));
+      var T = norm3([q[0] - p[0] || 1e-4, q[1] - p[1], q[2] - p[2]]);
+      var S = cross3(T, [0, 0, 1]);
+      if (Math.abs(S[0]) + Math.abs(S[1]) + Math.abs(S[2]) < 0.1) S = cross3(T, [1, 0, 0]);
+      S = norm3(S);
+      var N = norm3(cross3(T, S));
+      var t0 = t0a + (t0b - t0a) * u;
+      for (var k = 0; k < 5; k++) {
+        var a = (k + R()) / 5 * TAU, ca = Math.cos(a), sa = Math.sin(a);
+        var cc = mixc(col, [255, 255, 255], 0.12 * R());
+        E(p[0] + (S[0] * ca + N[0] * sa) * rad, p[1] + (S[1] * ca + N[1] * sa) * rad,
+          p[2] + (S[2] * ca + N[2] * sa) * rad,
+          S[0] * ca + N[0] * sa, S[1] * ca + N[1] * sa, S[2] * ca + N[2] * sa,
+          cc, 1, t0);
+      }
+    }
+  }
+
+  // Barg: X o'qi bo'ylab cho'ziladi, Z bo'yicha kengayadi, pastga egiladi
+  function leaf(len, wid, droop, c0, c1, t0, o) {
+    o = o || {};
+    surf(function (u, v) {
+      var w = (v * 2 - 1);
+      var wd = wid * Math.pow(Math.sin(PI * Math.pow(u, o.shape || 0.75)), 0.9);
+      return [len * u, -droop * len * u * u + 0.12 * wd * w * w, w * wd];
+    }, function (u, v) {
+      var vein = Math.abs(v - 0.5) < 0.04 ? 1.25 : 1;
+      var c = mixc(c0, c1, u * 0.7 + Math.abs(v - 0.5) * 0.6);
+      return [Math.min(255, c[0] * vein), Math.min(255, c[1] * vein), Math.min(255, c[2] * vein)];
+    }, Math.round(70 * len / 1.0 + 20), 22, {
+      anchor: null, size: 1,
+      t0: function (u) { return t0 + u * 0.8; },
+      fur: function (u, v) { return Math.abs(v - 0.5) > 0.42 ? 0.18 : 0.02; }, furLen: 0.04
+    });
+  }
+
+  var GREEN0 = [24, 95, 36], GREEN1 = [78, 185, 70];
+
+  /* =====================================================================
+     3. Gul boshlari (hammasi: bosh markazda, +Y tomonga qaraydi)
+     ===================================================================== */
+
+  // --- Qatlamli gul: atirgul va pion ---
+  function headLayered(o) {
+    var L = o.layers;
+    for (var j = 0; j < L; j++) {
+      (function (j) {
+        var tt = j / (L - 1);
+        var bj = o.r0 + o.dr * j;
+        var Hj = o.h0 - o.dh * j;
+        var mix = o.open * (0.25 + 0.75 * tt);
+        var ph = j * 1.3 + (o.phase || 0);
+        surf(function (u, v) {
+          var a = u * TAU;
+          var wave = 1 + o.wamp * Math.cos(o.lobes * a + ph) + o.ruf * v * v * Math.cos(o.rk * a + j);
+          var bell = Math.sin(PI * (0.15 + 0.8 * v));
+          var flare = 0.35 + 1.15 * v;
+          var r = bj * (bell * (1 - mix) + flare * mix) * wave;
+          var y = Hj * v * (1 - 0.5 * o.open * tt) - 0.03 * j;
+          return [r * Math.cos(a), y, r * Math.sin(a)];
+        }, function (u, v) {
+          var c = mixc(o.c0, o.c1, tt * 0.75 + v * 0.25);
+          if (v > 0.8) c = mixc(c, o.rim, (v - 0.8) / 0.2 * 0.65);
+          var sh = v < 0.22 ? 0.45 + 0.55 * v / 0.22 : 1;
+          return [c[0] * sh, c[1] * sh, c[2] * sh];
+        }, 100 + j * 8, 18, {
+          size: 1.3,
+          t0: function (u, v) { return 1.0 + 0.09 * j + v * 0.35; },
+          fur: function (u, v) { return v > 0.9 ? 0.2 : 0; }, furLen: 0.04
+        });
+      })(j);
+    }
+    if (o.center) {
+      for (var i = 0; i < 90 * DS; i++) {
+        var a = R() * TAU, r = Math.sqrt(R()) * 0.11;
+        E(r * Math.cos(a), o.h0 * 0.55 + R() * 0.03, r * Math.sin(a), 0, 1, 0,
+          mixc([255, 190, 30], [255, 230, 110], R()), 1.5, 1.2 + R() * 0.5, 0, 0, 0);
+      }
+    }
+  }
+  var ROSE_RED = { layers: 8, r0: 0.16, dr: 0.1, h0: 0.6, dh: 0.045, open: 0.7, lobes: 5, wamp: 0.14, ruf: 0.06, rk: 13,
+                   c0: [105, 4, 22], c1: [238, 36, 56], rim: [255, 150, 170], center: false };
+  function headRose(kind) {
+    var o = {};
+    for (var k in ROSE_RED) o[k] = ROSE_RED[k];
+    if (kind === "pink") { o.c0 = [120, 20, 50]; o.c1 = [235, 105, 135]; o.rim = [255, 205, 215]; o.center = true; o.open = 0.85; }
+    if (kind === "dark") { o.c0 = [70, 2, 14]; o.c1 = [185, 14, 34]; o.rim = [240, 120, 130]; }
+    if (kind === "coral") { o.c0 = [140, 30, 30]; o.c1 = [255, 120, 90]; o.rim = [255, 215, 190]; o.open = 0.8; o.center = true; }
+    headLayered(o);
+  }
+  function headPeony(kind) {
+    var c = kind === "white" ? { c0: [235, 170, 190], c1: [255, 240, 245], rim: [255, 255, 255] }
+          : kind === "deep" ? { c0: [140, 15, 70], c1: [238, 90, 150], rim: [255, 190, 215] }
+          : { c0: [210, 80, 130], c1: [255, 170, 205], rim: [255, 235, 245] };
+    headLayered({ layers: 12, r0: 0.12, dr: 0.08, h0: 0.8, dh: 0.045, open: 0.72, lobes: 7, wamp: 0.16, ruf: 0.06, rk: 15,
+                  c0: c.c0, c1: c.c1, rim: c.rim, center: true });
+  }
+
+  // --- Lilya ---
+  function headLily(col) {
+    col = col || {};
+    var inner = col.inner || [200, 12, 55], outer = col.outer || [255, 205, 220], throat = [235, 215, 60];
+    var Lt = 1.0;
+    for (var i = 0; i < 6; i++) {
+      (function (i) {
+        var phi = i * PI / 3 + 0.2;
+        var wmax = (i % 2 ? 0.36 : 0.30);
+        surf(function (u, v) {
+          var w = v * 2 - 1;
+          var wd = wmax * Math.pow(Math.sin(PI * Math.pow(u, 0.62)), 0.95);
+          var rad = Lt * u;
+          var y = Lt * (0.42 * u - 0.75 * u * u * u) + 0.18 * wd * w * w - 0.14 * wd * Math.abs(w);
+          return [Math.cos(phi) * rad - Math.sin(phi) * w * wd, y, Math.sin(phi) * rad + Math.cos(phi) * w * wd];
+        }, function (u, v) {
+          var w = Math.abs(v * 2 - 1);
+          var c = mixc(inner, outer, Math.pow(w, 2.6) * 0.9 + (u > 0.88 ? 0.15 : 0));
+          if (u < 0.2) c = mixc(throat, c, u / 0.2);
+          return c;
+        }, 46, 30, {
+          size: 1.1,
+          t0: function (u) { return 1.0 + 0.04 * i + u * 0.5; },
+          fur: function (u, v) { return Math.abs(v - 0.5) > 0.4 ? 0.5 : 0.04; }, furLen: 0.08
+        });
+        // qora dog'lar
+        for (var k = 0; k < 26 * DS; k++) {
+          var u = rr(0.18, 0.72), w = rr(-0.55, 0.55);
+          var wd = wmax * Math.pow(Math.sin(PI * Math.pow(u, 0.62)), 0.95);
+          var rad = Lt * u;
+          var y = Lt * (0.42 * u - 0.75 * u * u * u) + 0.18 * wd * w * w - 0.14 * wd * Math.abs(w) + 0.012;
+          E(Math.cos(phi) * rad - Math.sin(phi) * w * wd, y, Math.sin(phi) * rad + Math.cos(phi) * w * wd,
+            0, 1, 0, [70, 4, 22], 1.5, 1.4 + u * 0.4, 0, 0, 0);
+        }
+      })(i);
+    }
+    // changchi iplar va changchilar
+    for (var s = 0; s < 6; s++) {
+      var ph = s * PI / 3 + 0.5, tilt = rr(0.2, 0.45);
+      var len = rr(0.75, 0.95);
+      for (var q = 0; q <= 22; q++) {
+        var u = q / 22;
+        var x = Math.cos(ph) * len * u * Math.cos(tilt) * 0.7;
+        var z = Math.sin(ph) * len * u * Math.cos(tilt) * 0.7;
+        var y = len * u * 0.6 - 0.3 * u * u;
+        E(x, y, z, 0, 1, 0, mixc([235, 190, 40], [225, 110, 25], u), 1, 1.3 + u * 0.3, 0, 0, 0);
+      }
+      var tx = Math.cos(ph) * len * Math.cos(tilt) * 0.7, tz = Math.sin(ph) * len * Math.cos(tilt) * 0.7, ty = len * 0.6 - 0.3;
+      for (var a = 0; a < 7; a++) {
+        E(tx + (R() - 0.5) * 0.05, ty + (R() - 0.5) * 0.04, tz + (R() - 0.5) * 0.05, 0, 1, 0,
+          [225, 105, 20], 2.0, 1.7, 0, 0, 0);
+      }
+    }
+    // changchi tuguni (pistil)
+    for (var p = 0; p <= 26; p++) {
+      var u2 = p / 26;
+      E(0.1 * u2, u2 * 0.95 - 0.1 * u2 * u2, 0.12 * u2, 0, 1, 0, mixc([140, 200, 90], [240, 240, 140], u2), 1.1, 1.3 + u2 * 0.3, 0, 0, 0);
+    }
+  }
+
+  // lilya g'unchasi (sariq-yashil, uchi o'tkir)
+  function lilyBud(len, rad) {
+    surf(function (u, v) {
+      var a = v * TAU;
+      var r = rad * Math.pow(Math.sin(PI * Math.pow(u, 0.8)), 0.8);
+      return [r * Math.cos(a), len * u, r * Math.sin(a)];
+    }, function (u, v) {
+      var ridge = Math.abs(Math.sin(v * 3 * PI)) < 0.12 ? 0.75 : 1;
+      var c = mixc([110, 150, 40], [235, 215, 50], u);
+      return [c[0] * ridge, c[1] * ridge, c[2] * ridge];
+    }, 36, 40, { anchor: [0, len * 0.4, 0], size: 1.1, t0: function (u) { return 0.8 + u * 0.8; },
+                 fur: function () { return 0.12; }, furLen: 0.05 });
+  }
+
+  // --- Qizil o'rgimchak lilya (Lycoris) ---
+  function lycorisFloret() {
+    for (var i = 0; i < 6; i++) {
+      (function (i) {
+        var phi = i * PI / 3 + R() * 0.2;
+        surf(function (u, v) {
+          var w = v * 2 - 1;
+          var wd = 0.055 * Math.sin(PI * Math.pow(u, 0.7));
+          var rad = 0.62 * u;
+          var y = 0.5 * u * 0.9 - 0.9 * u * u * 0.75;
+          return [Math.cos(phi) * rad - Math.sin(phi) * w * wd, y, Math.sin(phi) * rad + Math.cos(phi) * w * wd];
+        }, function (u) { return mixc([170, 8, 22], [255, 70, 60], u); }, 22, 6, {
+          size: 1.1, t0: function (u) { return 1.0 + u * 0.4; },
+          fur: function () { return 0.1; }, furLen: 0.04
+        });
+      })(i);
+    }
+    for (var s = 0; s < 7; s++) {
+      var ph = s * TAU / 7 + R() * 0.3;
+      var reach = rr(1.0, 1.35), lift = rr(0.5, 0.8);
+      var last = null;
+      for (var q = 0; q <= 40; q++) {
+        var u = q / 40;
+        var x = Math.cos(ph) * reach * u, z = Math.sin(ph) * reach * u;
+        var y = lift * Math.sin(PI * u * 0.75) * 0.9 + 0.1 * u;
+        E(x, y, z, 0, 1, 0, mixc([225, 25, 30], [255, 80, 60], u), 1.0, 1.25 + u * 0.5, 0, 0, 0);
+        last = [x, y, z];
+      }
+      for (var a = 0; a < 6; a++) {
+        E(last[0] + (R() - 0.5) * 0.04, last[1] + (R() - 0.5) * 0.04, last[2] + (R() - 0.5) * 0.04, 0, 1, 0,
+          [255, 200, 35], 2.3, 1.8, 0, 0, 0);
+      }
+    }
+  }
+  function headSpider(count) {
+    for (var k = 0; k < count; k++) {
+      var th = k === 0 ? 0.05 : rr(0.45, 1.15);
+      var ph = k * 2.4 + 0.5;
+      var d = [Math.sin(th) * Math.cos(ph), Math.cos(th), Math.sin(th) * Math.sin(ph)];
+      place([d[0] * 0.28, d[1] * 0.28, d[2] * 0.28], d, k * 1.1, 0.62, lycorisFloret);
+    }
+  }
+
+  // --- Kungaboqar ---
+  function headSunflower() {
+    var Rd = 0.55;
+    // markaz: Fibonacci spirali (urug'lar)
+    var n = Math.round(3600 * DENS);
+    for (var i = 0; i < n; i++) {
+      var r = Rd * Math.sqrt((i + 0.5) / n);
+      var a = i * 2.399963;
+      var y = 0.08 * (1 - (r / Rd) * (r / Rd)) - 0.02;
+      var f = r / Rd;
+      var c = mixc([40, 16, 6], [120, 62, 12], Math.pow(f, 1.4));
+      if (R() < 0.12) c = mixc(c, [210, 140, 25], 0.7);
+      E(r * Math.cos(a), y, r * Math.sin(a), 0, 1, 0, c, 1.35, 1.0 + f * 0.6, 0, 0, 0);
+    }
+    // sariq changlar halqasi
+    for (var k = 0; k < 160 * DS; k++) {
+      var a2 = R() * TAU, r2 = Rd * rr(0.88, 1.02);
+      E(r2 * Math.cos(a2), 0.0, r2 * Math.sin(a2), 0, 1, 0, [235, 160, 20], 1.4, 1.5, 0, 0, 0);
+    }
+    // barglar: ikki qator
+    for (var row = 0; row < 3; row++) {
+      var N = row === 0 ? 30 : 34, base = row * 0.0, off = row * (PI / N);
+      var len = row === 2 ? 0.62 : 0.66;
+      for (var p = 0; p < N; p++) {
+        (function (p, row) {
+          var phi = p * TAU / N + off + R() * 0.05;
+          var curl = rr(-0.08, 0.14);
+          surf(function (u, v) {
+            var w = v * 2 - 1;
+            var wd = 0.105 * Math.pow(Math.sin(PI * Math.pow(u, 0.6)), 0.85) * (1 - Math.pow(u, 5) * 0.6);
+            var rad = Rd * 0.86 + len * u;
+            var y = -0.07 * row + 0.1 * Math.sin(u * PI * 0.8) * (row === 1 ? 0.5 : 1) - curl * u * u + 0.03 * Math.abs(w) * wd * 6;
+            return [Math.cos(phi) * rad - Math.sin(phi) * w * wd, y, Math.sin(phi) * rad + Math.cos(phi) * w * wd];
+          }, function (u, v) {
+            var w = Math.abs(v * 2 - 1);
+            var c = mixc([255, 205, 25], [248, 150, 12], u * 0.6 + w * 0.4 + row * 0.12);
+            if (Math.abs(v - 0.5) < 0.03) c = mixc(c, [190, 100, 5], 0.5);
+            return c;
+          }, 22, 8, {
+            size: 1.1, t0: function (u) { return 1.0 + row * 0.15 + u * 0.5; },
+            fur: function (u, v) { return u > 0.8 ? 0.35 : (Math.abs(v - 0.5) > 0.4 ? 0.12 : 0.02); }, furLen: 0.05
+          });
+        })(p, row);
+      }
+    }
+    // orqa yashil kosa barglari
+    for (var s = 0; s < 14; s++) {
+      var ph2 = s * TAU / 14;
+      for (var q = 0; q < 14; q++) {
+        var u = q / 14;
+        var rad = 0.4 + u * 0.5;
+        E(Math.cos(ph2) * rad, -0.14 - 0.12 * u, Math.sin(ph2) * rad, 0, -1, 0, mixc([30, 100, 30], [95, 160, 40], u), 1.2, 1.1 + u * 0.3, 0, 0, 0);
+      }
+    }
+  }
+
+  // --- Lavanda: bitta spayk (bosh asosda, +Y tomonga) ---
+  function lavSpike(len) {
+    var whorls = Math.round(24 * DS + 6);
+    for (var k = 0; k < whorls; k++) {
+      var u = k / whorls;
+      var y = u * len;
+      var rad = 0.05 * (0.5 + Math.sin(PI * Math.pow(u, 0.7)) * 0.9) * (1 - 0.3 * u) + 0.012;
+      var per = 5;
+      for (var f = 0; f < per; f++) {
+        var a = (f / per + k * 0.31) * TAU;
+        var cx = Math.cos(a) * rad, cz = Math.sin(a) * rad;
+        var c = mixc([185, 135, 240], [105, 62, 190], u * 0.8 + R() * 0.25);
+        for (var q = 0; q < 5; q++) {
+          E(cx + (R() - 0.5) * 0.03, y + (R() - 0.5) * 0.035, cz + (R() - 0.5) * 0.03,
+            Math.cos(a), 0.2, Math.sin(a), mixc(c, [235, 215, 255], R() * 0.25), 1.35, 1.0 + (1 - u) * 0.5 + 0.2 * R(), 0, y, 0);
+        }
+      }
+    }
+  }
+
+  // --- Ortensiya (gortenziya): ko'p mayda gulchalardan shar ---
+  function headHydrangea(Rb, palette) {
+    // ichki quyuq yadro (orqa tomon ko'rinib qolmasligi uchun)
+    var core = Math.round(5200 * DENS * Rb * Rb);
+    for (var q = 0; q < core; q++) {
+      var cy = 1 - 2 * R(), cr = Math.sqrt(1 - cy * cy), ca = R() * TAU;
+      var cd = [cr * Math.cos(ca), cy, cr * Math.sin(ca)];
+      var cc = mixc(palette[0], [18, 24, 70], 0.55 + 0.2 * R());
+      E(cd[0] * Rb * 0.93, cd[1] * Rb * 0.86, cd[2] * Rb * 0.93, cd[0], cd[1], cd[2], cc, 1.5, 1.0, 0, 0, 0);
+    }
+    var N = Math.round(1000 * DENS * Rb * 1.2);
+    for (var i = 0; i < N; i++) {
+      var yy = 1 - 2 * (i + 0.5) / N;
+      var rho = Math.sqrt(1 - yy * yy), ph = i * 2.399963;
+      var d = [rho * Math.cos(ph), yy, rho * Math.sin(ph)];
+      var pos = [d[0] * Rb, d[1] * Rb * 0.92, d[2] * Rb];
+      var f = clamp(0.5 - yy * 0.5 + (R() - 0.5) * 0.35, 0, 1);
+      var base = mixc(palette[0], palette[1], f);
+      if (R() < 0.08) base = palette[2];
+      var T1 = norm3(cross3(d, [0.3, 1, 0.2])), T2 = cross3(d, T1);
+      var rot = R() * TAU, fr = 0.11 * Rb / 0.9 + 0.045;
+      for (var k = 0; k < 4; k++) {
+        var a = rot + k * PI / 2;
+        for (var s = 0; s < 5; s++) {
+          var rad = fr * (0.3 + 0.7 * R()), sp = (R() - 0.5) * 0.6;
+          var aa = a + sp;
+          var c = mixc(base, [255, 255, 255], R() * 0.18);
+          E(pos[0] + (T1[0] * Math.cos(aa) + T2[0] * Math.sin(aa)) * rad + d[0] * 0.012,
+            pos[1] + (T1[1] * Math.cos(aa) + T2[1] * Math.sin(aa)) * rad + d[1] * 0.012,
+            pos[2] + (T1[2] * Math.cos(aa) + T2[2] * Math.sin(aa)) * rad + d[2] * 0.012,
+            d[0], d[1], d[2], c, 1.2, 1.0 + (1 - Math.abs(d[1])) * 0.4 + 0.3 * R(), 0, 0, 0);
+        }
+      }
+      E(pos[0] + d[0] * 0.02, pos[1] + d[1] * 0.02, pos[2] + d[2] * 0.02, d[0], d[1], d[2], [255, 225, 70], 1.3, 1.5, 0, 0, 0);
+    }
+  }
+
+  // --- Lola ---
+  function headTulip(c0, c1) {
+    var H = 1.05, Rb = 0.3;
+    for (var i = 0; i < 6; i++) {
+      (function (i) {
+        var inner = i % 2 === 1;
+        var phi = i * PI / 3;
+        var span = 0.62;
+        surf(function (u, v) {
+          var w = v * 2 - 1;
+          var env = Math.sin(PI * (0.08 + 0.84 * u));
+          var rad = Rb * (0.55 + 0.85 * env) * (inner ? 0.9 : 1.0) * (1 - Math.pow(u, 6) * 0.55);
+          var ang = phi + w * span * (1 - Math.pow(u, 3) * 0.85);
+          var tipPinch = 1 - Math.pow(u, 8) * 0.9;
+          rad *= tipPinch;
+          return [rad * Math.cos(ang), H * u, rad * Math.sin(ang)];
+        }, function (u, v) {
+          var w = Math.abs(v * 2 - 1);
+          var c = mixc(c0, c1, Math.pow(u, 0.9) * 0.9 + w * 0.2);
+          return c;
+        }, 52, 30, {
+          anchor: [0, 0.3, 0], size: 1.25, t0: function (u) { return 1.0 + (inner ? 0.2 : 0) + u * 0.5; },
+          fur: function (u, v) { return Math.abs(v - 0.5) > 0.44 ? 0.12 : 0; }, furLen: 0.04
+        });
+      })(i);
+    }
+  }
+
+  // --- Romashka ---
+  function headDaisy() {
+    var n = Math.round(260 * DENS);
+    for (var i = 0; i < n; i++) {
+      var r = 0.13 * Math.sqrt((i + 0.5) / n), a = i * 2.399963;
+      E(r * Math.cos(a), 0.07 * (1 - r * r * 40), r * Math.sin(a), 0, 1, 0,
+        mixc([255, 215, 30], [235, 150, 10], r / 0.13 * 0.7), 1.4, 1.0 + r * 3, 0, 0, 0);
+    }
+    var N = 21;
+    for (var p = 0; p < N; p++) {
+      (function (p) {
+        var phi = p * TAU / N + R() * 0.03;
+        var droop = rr(0.02, 0.12);
+        surf(function (u, v) {
+          var w = v * 2 - 1;
+          var wd = 0.09 * Math.pow(Math.sin(PI * Math.pow(u, 0.55)), 0.7) * (1 - 0.25 * u);
+          var rad = 0.12 + 0.62 * u;
+          var y = 0.03 - droop * u * u + 0.02 * Math.abs(w);
+          return [Math.cos(phi) * rad - Math.sin(phi) * w * wd, y, Math.sin(phi) * rad + Math.cos(phi) * w * wd];
+        }, function (u, v) {
+          var c = mixc([235, 240, 255], [255, 255, 255], u);
+          if (u < 0.2) c = mixc([250, 235, 150], c, u / 0.2);
+          if (Math.abs(v - 0.5) < 0.04) c = mixc(c, [190, 200, 225], 0.5);
+          return c;
+        }, 18, 6, {
+          size: 1.05, t0: function (u) { return 1.0 + u * 0.4; },
+          fur: function (u) { return u > 0.8 ? 0.4 : 0.04; }, furLen: 0.04
+        });
+      })(p);
+    }
+  }
+
+  // --- Lotus ---
+  function headLotus() {
+    var rows = [{ n: 9, lean: 1.15, len: 0.95, wd: 0.3, y: 0.0, off: 0.0 },
+                { n: 9, lean: 0.85, len: 0.85, wd: 0.28, y: 0.05, off: 0.35 },
+                { n: 7, lean: 0.55, len: 0.72, wd: 0.25, y: 0.1, off: 0.1 },
+                { n: 5, lean: 0.3, len: 0.55, wd: 0.2, y: 0.15, off: 0.5 }];
+    rows.forEach(function (rw, ri) {
+      for (var p = 0; p < rw.n; p++) {
+        (function (p) {
+          var phi = (p + rw.off) * TAU / rw.n;
+          surf(function (u, v) {
+            var w = v * 2 - 1;
+            var wd = rw.wd * Math.pow(Math.sin(PI * Math.pow(u, 0.72)), 0.95) * (1 - Math.pow(u, 6) * 0.2);
+            var out = rw.len * Math.sin(rw.lean * u) * 0.95 + 0.14;
+            var y = rw.y + rw.len * (1 - Math.cos(rw.lean * u)) * 0.8 + 0.05 * w * w * wd * 6;
+            return [Math.cos(phi) * out - Math.sin(phi) * w * wd, y, Math.sin(phi) * out + Math.cos(phi) * w * wd];
+          }, function (u, v) {
+            var w = Math.abs(v * 2 - 1);
+            var c = mixc([255, 250, 245], [245, 105, 165], Math.pow(u, 1.2) * 0.85 + ri * 0.04);
+            if (w > 0.82) c = mixc(c, [255, 235, 245], 0.4);
+            return c;
+          }, 46, 20, {
+            size: 1.25, t0: function (u) { return 1.0 + ri * 0.15 + u * 0.4; },
+            fur: function (u) { return u > 0.85 ? 0.15 : 0; }, furLen: 0.04
+          });
+        })(p);
+      }
+    });
+    // urug'donlik (sariq)
+    for (var i = 0; i < 170 * DS; i++) {
+      var a = R() * TAU, r = Math.sqrt(R()) * 0.17;
+      E(r * Math.cos(a), 0.28 + R() * 0.03, r * Math.sin(a), 0, 1, 0, mixc([255, 205, 40], [255, 240, 130], R()), 1.4, 1.5, 0, 0, 0);
+    }
+    for (var s = 0; s < 70 * DS; s++) {
+      var a2 = R() * TAU, r2 = rr(0.18, 0.34);
+      E(r2 * Math.cos(a2), 0.2 + R() * 0.07, r2 * Math.sin(a2), 0, 1, 0, [255, 200, 45], 1.5, 1.6, 0, 0, 0);
+    }
+  }
+
+  /* =====================================================================
+     4. Sahnalar (har bir tugma uchun bittadan)
+     ===================================================================== */
+  var CGREEN = [34, 120, 44];
+
+  // gul boshiga poya + barglar
+  function withStem(headPos, headDir, base, bend, rad, leaves) {
+    var mid = [(headPos[0] + base[0]) / 2 + bend[0], (headPos[1] + base[1]) / 2 + bend[1], (headPos[2] + base[2]) / 2 + bend[2]];
+    stem(base, mid, headPos, rad, CGREEN, 0.0, 1.0);
+    if (leaves) {
+      for (var i = 0; i < leaves; i++) {
+        var u = 0.2 + 0.5 * (i + 0.5) / leaves;
+        var p = bez(base, mid, headPos, u);
+        var side = i % 2 ? 1 : -1;
+        var dir = [side * rr(0.7, 1.0), rr(0.1, 0.5), rr(-0.3, 0.5)];
+        placeAlong(p, dir, 1, function () { leaf(rr(0.8, 1.2), 0.2, rr(0.15, 0.4), GREEN0, GREEN1, 0.3 + u * 0.6); });
+      }
+    }
+  }
+
+  function sceneLily() {
+    var base = [0, -1.9, 0];
+    var hA = [0.15, 0.55, 0], hB = [-1.0, 1.1, -0.2], hC = [0.95, 1.55, -0.3];
+    withStem(hA, [0.1, 0.3, 1], base, [0.1, 0, 0], 0.025, 4);
+    withStem(hB, [-0.5, 0.7, 0.6], base, [-0.2, 0, 0], 0.022, 3);
+    withStem(hC, [0.2, 1, 0], base, [0.3, 0, 0], 0.02, 2);
+    place(hA, [0.1, 0.3, 1], 0.4, 1.0, function () { headLily(); });
+    place(hB, [-0.55, 0.7, 0.55], -0.3, 0.8, function () { headLily(); });
+    place(hC, [0.35, 1, -0.1], 0, 1, function () { lilyBud(0.85, 0.2); });
+    place([0.5, 0.0, 0.2], [0.8, 1, 0.3], 0, 0.55, function () { lilyBud(0.85, 0.2); });
+  }
+
+  function sceneRose() {
+    var base = [0, -2.0, 0];
+    var a = [0.8, 0.3, 0.2], b = [-0.75, 0.95, 0.0], c = [0.25, -0.9, 0.5];
+    for (var i = 0; i < 6; i++) {
+      var s = i % 2 ? 1 : -1;
+      placeAlong([s * 0.2, -1.1 + i * 0.12, -0.2], [s * rr(0.7, 1), rr(0.2, 0.8), rr(-0.4, 0.3)], 1, function () {
+        leaf(rr(1.0, 1.5), 0.24, rr(0.1, 0.35), GREEN0, GREEN1, 0.4 + i * 0.1);
+      });
+    }
+    withStem(a, [0, 1, 0], base, [0.2, 0, 0], 0.03, 0);
+    withStem(b, [0, 1, 0], base, [-0.2, 0, 0], 0.03, 0);
+    place(b, [-0.15, 0.45, 1], 0.3, 0.9, function () { headRose("coral"); });
+    place(a, [0.15, 0.5, 1], 0.0, 1.0, function () { headRose("red"); });
+    place(c, [0.1, 0.55, 1], 0.9, 0.85, function () { headRose("pink"); });
+    place([-1.2, -0.4, 0.4], [-0.3, 0.55, 1], 1.7, 0.65, function () { headRose("dark"); });
+  }
+
+  function sceneSpider() {
+    var base = [0, -2.1, 0];
+    var heads = [[0, 0.65, 0, 1.0], [-1.05, 0.2, -0.1, 0.75], [1.0, 0.35, -0.1, 0.8]];
+    heads.forEach(function (h, i) {
+      var p = [h[0], h[1], h[2]];
+      var mid = [p[0] * 0.5 + (i === 1 ? -0.1 : 0.1), (p[1] + base[1]) / 2, 0];
+      stem(base, mid, p, 0.022, [150, 40, 40], 0.0, 1.0);
+      place(p, [h[0] * 0.2, 1, 0.5], i, h[3] * 1.05, function () { headSpider(i === 0 ? 7 : 5); });
+    });
+    for (var i = 0; i < 5; i++) {
+      var s = i % 2 ? 1 : -1;
+      placeAlong([s * 0.1, -2.05, 0], [s * 0.7, 1, 0.1 * i], 1, function () { leaf(rr(1.1, 1.5), 0.12, 0.35, GREEN0, GREEN1, 0.5); });
+    }
+  }
+
+  function sceneSunflower() {
+    var base = [0.1, -2.1, 0];
+    var h1 = [0, 0.55, 0], h2 = [1.35, -0.35, -0.4];
+    stem(base, [0.05, -0.8, 0], h1, 0.05, CGREEN, 0.0, 1.0);
+    stem(base, [0.8, -1.2, 0], h2, 0.035, CGREEN, 0.0, 1.0);
+    place(h1, [0.0, 0.18, 1], 0.2, 1.3, function () { headSunflower(); });
+    place(h2, [0.45, 0.2, 1], 0.7, 0.7, function () { headSunflower(); });
+    for (var i = 0; i < 4; i++) {
+      var s = i % 2 ? 1 : -1;
+      placeAlong([0.05 * s, -1.2 + i * 0.2, 0.05], [s * 1, 0.1 + 0.15 * i, 0.3], 1, function () { leaf(rr(1.0, 1.4), 0.42, rr(0.2, 0.4), GREEN0, GREEN1, 0.5 + i * 0.1, { shape: 0.55 }); });
+    }
+  }
+
+  function sceneLavender() {
+    var base = [0, -2.0, 0];
+    for (var i = 0; i < 13; i++) {
+      var t = (i - 6) / 6;
+      var ang = t * 0.55 + (R() - 0.5) * 0.12;
+      var h = rr(2.0, 2.7);
+      var dir = [Math.sin(ang), Math.cos(ang), (R() - 0.5) * 0.3];
+      var top = [base[0] + dir[0] * h, base[1] + dir[1] * h, base[2] + dir[2] * h];
+      var mid = [base[0] + dir[0] * h * 0.5 + (R() - 0.5) * 0.12, base[1] + dir[1] * h * 0.5, base[2] + dir[2] * h * 0.5];
+      stem(base, mid, top, 0.012, [75, 130, 60], 0.0, 1.0);
+      place(top, dir, 0, 1.0, function () { lavSpike(rr(0.65, 0.9)); });
+    }
+    for (var k = 0; k < 7; k++) {
+      var s = k % 2 ? 1 : -1;
+      placeAlong([0, -1.9 + k * 0.05, 0], [s * rr(0.3, 0.9), 1, rr(-0.3, 0.3)], 1, function () { leaf(rr(1.0, 1.5), 0.06, rr(0.2, 0.5), [60, 110, 60], [150, 190, 140], 0.4); });
+    }
+  }
+
+  function sceneHydrangea() {
+    var base = [0, -2.0, 0];
+    var P = [[0, 0.45, 0, 1.0, [[70, 155, 235], [140, 110, 225], [235, 140, 200]]],
+             [-1.15, -0.15, -0.3, 0.65, [[235, 135, 190], [170, 110, 230], [120, 170, 240]]],
+             [1.05, -0.05, -0.3, 0.68, [[85, 205, 235], [110, 130, 235], [225, 150, 210]]]];
+    P.forEach(function (h, i) {
+      stem(base, [h[0] * 0.4, -0.9, 0], [h[0], h[1], h[2]], 0.03, CGREEN, 0, 1);
+      pushTF([1, 0, 0, 0, 1, 0, 0, 0, 1], [h[0], h[1], h[2]], 1);
+      headHydrangea(h[3] * 0.95, h[4]);
+      popTF();
+    });
+    for (var i = 0; i < 6; i++) {
+      var s = i % 2 ? 1 : -1;
+      placeAlong([s * 0.15, -1.1 + i * 0.05, 0.1], [s * 1, 0.25 + 0.1 * i, 0.5], 1, function () { leaf(rr(1.1, 1.5), 0.55, rr(0.2, 0.45), GREEN0, GREEN1, 0.4 + i * 0.1, { shape: 0.6 }); });
+    }
+  }
+
+  function sceneTulip() {
+    var base = [0, -2.0, 0];
+    var cols = [[[150, 5, 25], [255, 70, 60]], [[255, 160, 10], [255, 235, 80]], [[210, 60, 130], [255, 190, 215]],
+                [[180, 20, 60], [255, 110, 130]], [[245, 245, 255], [255, 200, 215]]];
+    var xs = [-1.5, -0.75, 0, 0.75, 1.5], ys = [0.0, 0.55, 0.9, 0.5, 0.05];
+    for (var i = 0; i < 5; i++) {
+      var head = [xs[i] * 0.85, ys[i], (i % 2) * 0.2];
+      stem(base, [xs[i] * 0.4, -0.9, 0.1], head, 0.028, CGREEN, 0, 1);
+      place(head, [xs[i] * 0.12, 1, 0.1], i, 0.95, function () { headTulip(cols[i][0], cols[i][1]); });
+    }
+    for (var k = 0; k < 8; k++) {
+      var s = k % 2 ? 1 : -1;
+      placeAlong([s * 0.1, -2.0, 0.05 * k], [s * rr(0.25, 0.8), 1, rr(-0.2, 0.4)], 1, function () { leaf(rr(1.5, 2.1), 0.2, rr(0.25, 0.5), GREEN0, GREEN1, 0.5 + k * 0.05, { shape: 0.9 }); });
+    }
+  }
+
+  function sceneDaisy() {
+    var base = [0, -2.0, 0];
+    var P = [[-1.3, 0.4], [-0.7, 1.1], [0, 0.6], [0.75, 1.15], [1.35, 0.35], [-0.35, -0.2], [0.45, -0.25], [-1.0, -0.4], [1.05, -0.5]];
+    P.forEach(function (p, i) {
+      var head = [p[0], p[1], (i % 3) * 0.15];
+      stem(base, [p[0] * 0.4, -0.9, 0], head, 0.016, [60, 140, 55], 0, 1);
+      place(head, [p[0] * 0.15, 0.5, 1], i * 0.7, rr(0.55, 0.75), function () { headDaisy(); });
+    });
+    for (var k = 0; k < 8; k++) {
+      var s = k % 2 ? 1 : -1;
+      placeAlong([s * 0.1, -2.0, 0], [s * rr(0.4, 1), rr(0.4, 1), rr(-0.2, 0.3)], 1, function () { leaf(rr(0.8, 1.1), 0.1, rr(0.2, 0.45), GREEN0, GREEN1, 0.5); });
+    }
+  }
+
+  function scenePeony() {
+    var base = [0, -2.0, 0];
+    var P = [[0.3, 0.35, 0.3, 1.0, "pink"], [-1.2, 0.8, -0.1, 0.8, "white"], [1.15, -0.5, 0.5, 0.72, "deep"]];
+    P.forEach(function (h) {
+      var head = [h[0], h[1], h[2]];
+      stem(base, [h[0] * 0.4, -0.9, 0], head, 0.03, CGREEN, 0, 1);
+    });
+    for (var i = 0; i < 6; i++) {
+      var s = i % 2 ? 1 : -1;
+      placeAlong([s * 0.2, -1.0 + i * 0.1, 0], [s * rr(0.7, 1), rr(0.2, 0.7), rr(-0.2, 0.5)], 1, function () { leaf(rr(1.0, 1.4), 0.3, rr(0.15, 0.4), GREEN0, GREEN1, 0.4 + i * 0.1); });
+    }
+    P.forEach(function (h) {
+      place([h[0], h[1], h[2]], [h[0] * 0.1, 0.35, 1], h[0], h[3], function () { headPeony(h[4]); });
+    });
+  }
+
+  function sceneLotus() {
+    var base = [0.1, -2.1, 0];
+    // suv ustidagi katta barg
+    placeAlong([0, -0.75, 0], [1, 0, 0], 1, function () {
+      surf(function (u, v) {
+        var a = v * TAU, r = 2.0 * Math.sqrt(u);
+        return [r * Math.cos(a), 0.12 * (r / 2) * (r / 2) * 1.2, r * Math.sin(a)];
+      }, function (u, v) {
+        var vein = Math.abs(Math.sin(v * TAU * 9)) < 0.05 && u > 0.1 ? 1.35 : 1;
+        var c = mixc([20, 80, 36], [70, 160, 70], u * 0.8);
+        return [Math.min(255, c[0] * vein), Math.min(255, c[1] * vein), Math.min(255, c[2] * vein)];
+      }, 90, 160, { anchor: null, size: 1.0, t0: function (u) { return 0.2 + u * 0.9; },
+                    fur: function (u) { return u > 0.92 ? 0.25 : 0; }, furLen: 0.05 });
+    });
+    var h1 = [0.0, 0.35, 0.05];
+    stem(base, [0.0, -0.9, 0], h1, 0.04, CGREEN, 0, 1);
+    place(h1, [0, 1, 0.5], 0.3, 1.25, function () { headLotus(); });
+    var h2 = [1.5, -0.1, 0.5];
+    stem([1.4, -0.7, 0.4], [1.45, -0.4, 0.45], h2, 0.025, CGREEN, 0.2, 1);
+    place(h2, [0.3, 1, 0.3], 0, 0.55, function () { headLotus(); });
+  }
+
+  function sceneMixed() {
+    var base = [0, -2.6, 0];
+    function link(h, bend, rad, col) {
+      stem(base, [h[0] * 0.35 + bend, -1.4, h[2] * 0.3], h, rad || 0.022, col || CGREEN, 0, 1);
+    }
+    // barglar (orqada)
+    for (var i = 0; i < 9; i++) {
+      var s = i % 2 ? 1 : -1;
+      placeAlong([s * 0.15, -0.9 + (i % 4) * 0.3, -0.2], [s * rr(0.6, 1), rr(0.1, 0.8), rr(-0.5, 0.2)], 1, function () {
+        leaf(rr(1.0, 1.5), 0.26, rr(0.15, 0.4), GREEN0, GREEN1, 0.4 + (i % 5) * 0.1);
+      });
+    }
+    // lavanda shoxchalari
+    [[-1.7, 0.9], [1.75, 1.2], [1.2, 1.9]].forEach(function (p) {
+      var top = [p[0], p[1], -0.2];
+      link(top, 0, 0.012, [75, 130, 60]);
+      place(top, [p[0] * 0.15, 1, 0], 0, 0.9, function () { lavSpike(0.8); });
+    });
+    // kungaboqar (orqa-tepada)
+    var hs = [0.1, 1.55, -0.6]; link(hs, 0, 0.04);
+    place(hs, [0, 0.25, 1], 0.2, 0.95, function () { headSunflower(); });
+    // lolalar
+    var ht1 = [-0.55, 2.0, -0.4]; link(ht1, 0, 0.022);
+    place(ht1, [-0.1, 1, 0.1], 0, 0.6, function () { headTulip([150, 5, 25], [255, 80, 60]); });
+    var ht2 = [0.9, 2.05, -0.5]; link(ht2, 0, 0.022);
+    place(ht2, [0.15, 1, 0.1], 1, 0.55, function () { headTulip([255, 160, 10], [255, 235, 80]); });
+    // o'rgimchak lilya (chapda)
+    var hsp = [-1.15, 1.35, 0.05]; link(hsp, -0.1, 0.02, [150, 40, 40]);
+    place(hsp, [-0.3, 1, 0.5], 0.4, 0.8, function () { headSpider(6); });
+    // ortensiya (o'ngda)
+    var hh = [1.05, 0.65, 0.1]; link(hh, 0, 0.03);
+    pushTF([1, 0, 0, 0, 1, 0, 0, 0, 1], hh, 1); headHydrangea(0.72, [[70, 160, 235], [140, 110, 225], [235, 140, 200]]); popTF();
+    // lilya
+    var hl = [-0.35, 0.75, 0.7]; link(hl, 0, 0.02);
+    place(hl, [-0.2, 0.35, 1], 0.4, 0.62, function () { headLily(); });
+    // atirgullar (old tomonda)
+    var hr1 = [-0.95, 0.05, 0.55]; link(hr1, 0, 0.026);
+    place(hr1, [-0.3, 0.4, 1], 0.2, 0.82, function () { headRose("red"); });
+    var hr2 = [0.25, -0.2, 0.85]; link(hr2, 0, 0.026);
+    place(hr2, [0.1, 0.45, 1], 0.9, 0.95, function () { headRose("pink"); });
+    // pion va romashkalar
+    var hp = [1.0, -0.55, 0.55]; link(hp, 0, 0.026);
+    place(hp, [0.3, 0.3, 1], 0, 0.62, function () { headPeony("pink"); });
+    [[-0.4, -0.55, 0.9], [0.65, 0.25, 0.85], [-1.55, 0.0, 0.2]].forEach(function (p, i) {
+      link(p, 0, 0.014, [60, 140, 55]);
+      place(p, [p[0] * 0.1, 0.5, 1], i, 0.42, function () { headDaisy(); });
+    });
+    // gul o'rami (qog'oz) o'rniga bog'lovchi lenta
+    for (var a = 0; a < 40; a++) {
+      var ang = a / 40 * TAU;
+      E(Math.cos(ang) * 0.16, -2.2 + R() * 0.2, Math.sin(ang) * 0.16, Math.cos(ang), 0, Math.sin(ang), [235, 175, 45], 1.4, 0.8, undefined, undefined, undefined);
+    }
+  }
+
+  var SCENES = [
+    { name: "Lily", title: "Lily", build: sceneLily, seed: 11 },
+    { name: "Rose", title: "Garden Rose", build: sceneRose, seed: 12 },
+    { name: "Spider Lily", title: "Red Spider Lily", build: sceneSpider, seed: 13 },
+    { name: "Sunflower", title: "Sunflower", build: sceneSunflower, seed: 14 },
+    { name: "Lavender", title: "Lavender", build: sceneLavender, seed: 15 },
+    { name: "Hydrangea", title: "Hydrangea", build: sceneHydrangea, seed: 16 },
+    { name: "Tulip", title: "Tulip", build: sceneTulip, seed: 17 },
+    { name: "Daisy", title: "Daisy", build: sceneDaisy, seed: 18 },
+    { name: "Peony", title: "Peony", build: scenePeony, seed: 19 },
+    { name: "Lotus", title: "Lotus", build: sceneLotus, seed: 20, pitch: 0.55 },
+    { name: "Mixed Bouquet", title: "Mixed Bouquet", build: sceneMixed, seed: 21 }
+  ];
+
+  // sahnani qurish: nuqtalarni Float32Array ga o'girish va markazlash
+  function buildScene(sc) {
+    if (sc.data) return;
+    seed = sc.seed;
+    PT = []; stack = []; TF = { m: [1, 0, 0, 0, 1, 0, 0, 0, 1], o: [0, 0, 0], s: 1 };
+    sc.build();
+    var A = new Float32Array(PT);
+    var n = A.length / STRIDE;
+    var minx = 1e9, maxx = -1e9, miny = 1e9, maxy = -1e9, minz = 1e9, maxz = -1e9;
+    for (var i = 0; i < n; i++) {
+      var o = i * STRIDE;
+      var x = A[o], y = A[o + 1], z = A[o + 2];
+      if (x < minx) minx = x; if (x > maxx) maxx = x;
+      if (y < miny) miny = y; if (y > maxy) maxy = y;
+      if (z < minz) minz = z; if (z > maxz) maxz = z;
+    }
+    var cx = (minx + maxx) / 2, cy = (miny + maxy) / 2, cz = (minz + maxz) / 2;
+    for (i = 0; i < n; i++) {
+      o = i * STRIDE;
+      A[o] -= cx; A[o + 1] -= cy; A[o + 2] -= cz;
+      A[o + 11] -= cx; A[o + 12] -= cy; A[o + 13] -= cz;
+    }
+    var nd = 0;
+    for (i = 0; i < n; i++) {
+      o = i * STRIDE;
+      if (A[o + 14] === 0 && A[o + 15] === 0 && A[o + 16] === 0) nd++;
+    }
+    sc.nDots = Math.max(1, nd);
+    sc.data = A; sc.n = n;
+    var last = 0;
+    for (i = 0; i < n; i++) last = Math.max(last, A[i * STRIDE + 10]);
+    sc.bloom = last + 1 / 1.1;           // gul to'liq ochiladigan vaqt (soniya)
+    sc.w = maxx - minx; sc.h = maxy - miny; sc.d = maxz - minz;
+    PT = [];
+  }
+
+  /* =====================================================================
+     5. Chizish (o'zimiz yozgan z-buffer, piksel bo'yicha)
+     ===================================================================== */
+  var W = 0, H = 0, rw = 0, rh = 0, rs = 1;
+  var img = null, d32 = null, zb = null;
+  var scene = null, sceneStart = 0, started = false;
+  var userYaw = 0, userPitch = 0, zoom = 1, spin = 0;
+  var gw = 0, gh = 0;
+
+  function resize() {
+    W = window.innerWidth; H = window.innerHeight;
+    rs = Math.min(window.devicePixelRatio || 1, MOBILE ? 1.5 : 1.75);
+    rw = Math.max(2, Math.round(W * rs)); rh = Math.max(2, Math.round(H * rs));
+    canvas.width = rw; canvas.height = rh;
+    img = ctx.createImageData(rw, rh);
+    d32 = new Uint32Array(img.data.buffer);
+    zb = new Float32Array(rw * rh);
+    gw = Math.max(2, Math.round(rw / 6)); gh = Math.max(2, Math.round(rh / 6));
+    glow.width = gw; glow.height = gh;
+  }
+
+  function render(T, now) {
+    var A = scene.data, N = scene.n;
+    d32.fill(0xFF000000);
+    zb.fill(-1e9);
+
+    var yaw = userYaw + 0.42 * Math.sin(now * 0.00042) + spin;
+    var pit = userPitch + (scene.pitch || 0) + 0.06 * Math.sin(now * 0.0003);
+    var cy_ = Math.cos(yaw), sy_ = Math.sin(yaw), cp = Math.cos(pit), sp = Math.sin(pit);
+    // aylantirish matritsasi: avval Y (yaw), keyin X (pitch)
+    var m00 = cy_, m01 = 0, m02 = sy_;
+    var m10 = sp * sy_, m11 = cp, m12 = -sp * cy_;
+    var m20 = -cp * sy_, m21 = sp, m22 = cp * cy_;
+
+    var fitW = rw * 0.92 / (scene.w + 0.5), fitH = rh * 0.74 / (scene.h + 0.5);
+    var sc = Math.min(fitW, fitH) * zoom;
+    var DC = Math.max(scene.w, scene.h) * 3.2;
+    var cx0 = rw * 0.5, cy0 = rh * 0.46;
+    // nuqta kattaligi: nuqtalar soniga va ekrandagi yuzaga qarab o'zi moslanadi
+    var area = (scene.w * sc) * (scene.h * sc) * 0.4;
+    var dotBase = clamp(Math.sqrt(area / scene.nDots) * 1.7, 1.0, 5.0);
+
+    var LXd = -0.4, LYd = 0.65, LZd = 0.65;
+    var ll = Math.sqrt(LXd * LXd + LYd * LYd + LZd * LZd); LXd /= ll; LYd /= ll; LZd /= ll;
+
+    var rwI = rw, rhI = rh;
+
+    for (var i = 0; i < N; i++) {
+      var o = i * STRIDE;
+      var f = (T - A[o + 10]) * 1.1;
+      if (f <= 0) continue;
+      if (f > 1) f = 1;
+      var e = f * f * (3 - 2 * f);
+      var bf = 0.3 + 0.7 * e;
+
+      var ax = A[o + 11], ay = A[o + 12], az = A[o + 13];
+      var px = ax + (A[o] - ax) * bf, py = ay + (A[o + 1] - ay) * bf, pz = az + (A[o + 2] - az) * bf;
+
+      var X = px * m00 + py * m01 + pz * m02;
+      var Y = px * m10 + py * m11 + pz * m12;
+      var Z = px * m20 + py * m21 + pz * m22;
+      var dd = DC - Z;
+      if (dd < 0.2) continue;
+      var pr = DC / dd;
+      var sx = cx0 + X * sc * pr, sy = cy0 - Y * sc * pr;
+      if (sx < -20 || sx > rwI + 20 || sy < -20 || sy > rhI + 20) continue;
+
+      var lx = A[o + 14], ly = A[o + 15], lz = A[o + 16];
+      var r, g, b;
+      var isLine = (lx !== 0 || ly !== 0 || lz !== 0);
+
+      if (isLine) {
+        r = A[o + 6]; g = A[o + 7]; b = A[o + 8];
+        lx *= e; ly *= e; lz *= e;
+        var qx = px + lx, qy = py + ly, qz = pz + lz;
+        var X2 = qx * m00 + qy * m01 + qz * m02;
+        var Y2 = qx * m10 + qy * m11 + qz * m12;
+        var Z2 = qx * m20 + qy * m21 + qz * m22;
+        var d2 = DC - Z2; if (d2 < 0.2) continue;
+        var pr2 = DC / d2;
+        var ex = cx0 + X2 * sc * pr2, ey = cy0 - Y2 * sc * pr2;
+        var len = Math.abs(ex - sx) + Math.abs(ey - sy);
+        var steps = Math.min(10, Math.max(1, Math.ceil(len / 1.2)));
+        var col = (255 << 24) | ((b > 255 ? 255 : b) << 16) | ((g > 255 ? 255 : g) << 8) | (r > 255 ? 255 : r);
+        for (var s = 0; s <= steps; s++) {
+          var t = s / steps;
+          var qxp = (sx + (ex - sx) * t) | 0, qyp = (sy + (ey - sy) * t) | 0;
+          if (qxp < 0 || qxp >= rwI || qyp < 0 || qyp >= rhI) continue;
+          var zz = Z + (Z2 - Z) * t + 0.002;
+          var idx = qyp * rwI + qxp;
+          if (zz > zb[idx]) { zb[idx] = zz; d32[idx] = col; }
+        }
+        continue;
+      }
+
+      // yorug'lik
+      var nx = A[o + 3], ny = A[o + 4], nz = A[o + 5];
+      var NX = nx * m00 + ny * m01 + nz * m02;
+      var NY = nx * m10 + ny * m11 + nz * m12;
+      var NZ = nx * m20 + ny * m21 + nz * m22;
+      if (NZ < 0) { NX = -NX; NY = -NY; NZ = -NZ; }
+      var dl = NX * LXd + NY * LYd + NZ * LZd; if (dl < 0) dl = 0;
+      var sh = 0.42 + 0.78 * dl;
+      var rim = 1 - NZ; rim = rim * rim * rim * 0.22;
+      r = A[o + 6] * sh + 255 * rim; g = A[o + 7] * sh + 255 * rim; b = A[o + 8] * sh + 255 * rim;
+      if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255;
+      var color = (255 << 24) | (b << 16) | (g << 8) | r;
+
+      var ss = (A[o + 9] * dotBase * pr * (0.55 + 0.45 * e) + 0.4) | 0;
+      if (ss < 1) ss = 1;
+      var x0 = (sx - ss * 0.5) | 0, y0 = (sy - ss * 0.5) | 0;
+      for (var yy = 0; yy < ss; yy++) {
+        var yp = y0 + yy; if (yp < 0 || yp >= rhI) continue;
+        for (var xx = 0; xx < ss; xx++) {
+          var xp = x0 + xx; if (xp < 0 || xp >= rwI) continue;
+          var id2 = yp * rwI + xp;
+          if (Z > zb[id2]) { zb[id2] = Z; d32[id2] = color; }
+        }
+      }
+    }
+
+    ctx.putImageData(img, 0, 0);
+
+    // yumshoq nur (glow): kichraytirib, qayta kattalashtirib qo'shamiz
+    gctx.globalCompositeOperation = "copy";
+    gctx.drawImage(canvas, 0, 0, gw, gh);
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.55;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(glow, 0, 0, rw, rh);
+    ctx.restore();
+  }
+
+  /* =====================================================================
+     6. Tugmalar, musiqa, boshqaruv
+     ===================================================================== */
+  var HOLD = 4;   // ochilgan gul necha soniya turadi
+  var currentIndex = 0;
+  var btns = [];
+  function select(i) {
+    currentIndex = i;
+    var sc = SCENES[i];
+    buildScene(sc);
+    scene = sc;
+    sceneStart = performance.now();
+    userYaw = 0; userPitch = 0; zoom = 1;
+    titleEl.textContent = sc.title + " · Point-Lines";
+    btns.forEach(function (b, k) { b.classList.toggle("on", k === i); });
+    var el = btns[i];
+    if (el && el.scrollIntoView) { try { el.scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" }); } catch (e) {} }
+  }
+  SCENES.forEach(function (sc, i) {
+    var b = document.createElement("button");
+    b.textContent = sc.name;
+    b.addEventListener("click", function () { select(i); });
+    tabsEl.appendChild(b);
+    btns.push(b);
+  });
+
+  var music = document.getElementById("music");
+  var startEl = document.getElementById("start");
+  var muteBtn = document.getElementById("mute");
+  var skipT = 0, skipTab = 0;
+  try {
+    var qs = new URLSearchParams(location.search);
+    skipT = parseFloat(qs.get("t")) || 0;
+    skipTab = parseInt(qs.get("tab"), 10) || 0;
+  } catch (e) {}
+  started = skipT > 0;
+  if (started) startEl.style.display = "none";
+
+  function playMusic() {
+    try { var p = music.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+  }
+  startEl.addEventListener("click", function () {
+    if (started) return;
+    started = true;
+    sceneStart = performance.now();
+    startEl.style.display = "none";
+    playMusic();
+  });
+  muteBtn.addEventListener("click", function () {
+    music.muted = !music.muted;
+    muteBtn.innerHTML = music.muted ? "&#128263;" : "&#128266;";
+  });
+  music.addEventListener("error", function () { muteBtn.style.display = "none"; });
+
+  // sichqoncha / barmoq bilan aylantirish va yaqinlashtirish
+  var pointers = {}, lastDist = 0;
+  canvas.addEventListener("pointerdown", function (e) {
+    pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
+    try { canvas.setPointerCapture(e.pointerId); } catch (er) {}
+    lastDist = 0;
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    var p = pointers[e.pointerId]; if (!p) return;
+    var ids = Object.keys(pointers);
+    if (ids.length === 2) {
+      var a = pointers[ids[0]], b = pointers[ids[1]];
+      p.x = e.clientX; p.y = e.clientY;
+      var d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (lastDist) zoom = clamp(zoom * d / lastDist, 0.6, 2.6);
+      lastDist = d;
+      return;
+    }
+    userYaw += (e.clientX - p.x) * 0.006;
+    userPitch = clamp(userPitch + (e.clientY - p.y) * 0.004, -0.7, 0.7);
+    p.x = e.clientX; p.y = e.clientY;
+  });
+  function up(e) { delete pointers[e.pointerId]; lastDist = 0; }
+  canvas.addEventListener("pointerup", up);
+  canvas.addEventListener("pointercancel", up);
+  canvas.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    zoom = clamp(zoom * Math.exp(-e.deltaY * 0.0012), 0.6, 2.6);
+  }, { passive: false });
+
+  window.addEventListener("resize", resize);
+  resize();
+  select(skipTab);
+  if (skipT > 0) sceneStart = performance.now() - skipT * 1000;
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (!scene) return;
+    var T = started ? (now - sceneStart) / 1000 : 0;
+    render(T, now);
+    // gul ochilib bo'lgach, biroz turib keyingisiga o'tadi
+    if (started && T > scene.bloom + HOLD && !Object.keys(pointers).length) {
+      select((currentIndex + 1) % SCENES.length);
+    }
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
